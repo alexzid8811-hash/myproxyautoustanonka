@@ -31,6 +31,13 @@ valid_domain() {
     [[ ${labels[-1]} == *[a-z]* ]]
 }
 valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 && 10#$1 != 80 )); }
+valid_ipv4() {
+    local octet
+    local -a octets
+    [[ $1 =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
+    IFS=. read -ra octets <<< "$1"
+    for octet in "${octets[@]}"; do (( octet <= 255 )) || return 1; done
+}
 valid_password() {
     [[ ${#1} -ge 16 && ${#1} -le 64 && $1 != *[!a-zA-Z0-9._@%+=:,/!\-]* ]]
 }
@@ -73,7 +80,39 @@ show_result() {
     say 'Локальная проверка не подтверждает доступность VPS из Интернета: проверьте firewall у провайдера.'
 }
 
+select_certbot() {
+    CERTBOT=/usr/bin/certbot
+    [[ $CERT_MODE == ip ]] || return 0
+    if "$CERTBOT" --help all | grep -F -- '--ip-address' >/dev/null; then
+        return 0
+    fi
+    python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' ||
+        die 'Для сертификата на IP нужен Certbot 5.3+ или Python 3.10+ для его установки.'
+    say 'Устанавливаем Certbot с поддержкой сертификатов на IP в отдельное окружение…'
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-venv
+    python3 -m venv "$LIB/certbot-venv"
+    "$LIB/certbot-venv/bin/python" -m pip --isolated install \
+        --index-url https://pypi.org/simple 'certbot>=5.3,<6'
+    CERTBOT=$LIB/certbot-venv/bin/certbot
+}
+
+issue_certificate() {
+    local -a identifier=(--domain "$PROXY_HOST")
+    if [[ $CERT_MODE == ip ]]; then
+        identifier=(--ip-address "$PROXY_HOST" --required-profile shortlived)
+    fi
+    "$CERTBOT" certonly --standalone --preferred-challenges http --http-01-address 0.0.0.0 \
+        --non-interactive --agree-tos --email "$EMAIL" "${identifier[@]}" --cert-name proxy \
+        --keep-until-expiring --config-dir "$BASE/acme" \
+        --work-dir /var/lib/foxyproxy-acme --logs-dir /var/log/foxyproxy-acme
+}
+
 write_configs() {
+    local profile_flag='' verify_flag=-verify_hostname
+    if [[ $CERT_MODE == ip ]]; then
+        profile_flag=' --required-profile shortlived'
+        verify_flag=-verify_ip
+    fi
     cat > "$SQUID_DIR/foxyproxy-vps.conf" <<EOF
 visible_hostname foxyproxy-vps
 http_port 127.0.0.1:$INNER
@@ -112,8 +151,7 @@ foreground = yes
 syslog = no
 pid =
 sslVersionMin = TLSv1.2
-cert = $TLS_DIR/fullchain.pem
-key = $TLS_DIR/privkey.pem
+cert = $TLS_DIR/certificate.pem
 [https-proxy]
 accept = 0.0.0.0:$PORT
 connect = 127.0.0.1:$INNER
@@ -164,25 +202,44 @@ RestrictSUIDSGID=true
 [Install]
 WantedBy=multi-user.target
 EOF
-    # Fixed paths, no user-controlled shell commands in the deploy hook.
-    cat > "$LIB/deploy-cert" <<'HOOK'
+    cat > "$LIB/renew-cert" <<EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+exec "$CERTBOT" renew --non-interactive --cert-name proxy$profile_flag \\
+    --config-dir "$BASE/acme" --work-dir /var/lib/foxyproxy-acme --logs-dir /var/log/foxyproxy-acme "\$@"
+EOF
+    # PROXY_HOST is validated as a bare IPv4 or an ASCII hostname before rendering.
+    cat > "$LIB/deploy-cert" <<EOF
 #!/usr/bin/env bash
 set -Eeuo pipefail
 umask 077
-BASE=/etc/foxyproxy-vps
-TLS_DIR=/etc/stunnel/foxyproxy-vps
 LINEAGE="$BASE/acme/live/proxy"
-[[ ${RENEWED_LINEAGE:-} == "$LINEAGE" ]] || exit 0
-openssl x509 -in "$LINEAGE/fullchain.pem" -noout -checkend 0 >/dev/null
-install -o root -g proxy -m 640 "$LINEAGE/fullchain.pem" "$TLS_DIR/fullchain.pem.new"
-install -o root -g proxy -m 640 "$LINEAGE/privkey.pem" "$TLS_DIR/privkey.pem.new"
-mv -f "$TLS_DIR/fullchain.pem.new" "$TLS_DIR/fullchain.pem"
-mv -f "$TLS_DIR/privkey.pem.new" "$TLS_DIR/privkey.pem"
-if systemctl is-active --quiet foxyproxy-tls.service; then
+TLS_DIR="$TLS_DIR"
+openssl verify -purpose sslserver $verify_flag "$PROXY_HOST" \\
+    -CAfile /etc/ssl/certs/ca-certificates.crt \\
+    -untrusted "\$LINEAGE/chain.pem" "\$LINEAGE/cert.pem" >/dev/null
+new_bundle=\$(mktemp "\$TLS_DIR/.certificate.XXXXXX")
+trap 'rm -f -- "\$new_bundle"' EXIT
+cat "\$LINEAGE/fullchain.pem" "\$LINEAGE/privkey.pem" > "\$new_bundle"
+# Check that the key matches the leaf certificate before replacing the bundle.
+cert_key=\$(openssl x509 -in "\$LINEAGE/cert.pem" -noout -pubkey)
+private_key=\$(openssl pkey -in "\$LINEAGE/privkey.pem" -pubout)
+[[ \$cert_key == "\$private_key" ]]
+if cmp -s "\$new_bundle" "\$TLS_DIR/certificate.pem"; then
+    if [[ \${1:-} != --initial ]] && systemctl is-enabled --quiet foxyproxy-tls.service &&
+        ! systemctl is-active --quiet foxyproxy-tls.service; then
+        systemctl restart foxyproxy-tls.service
+    fi
+    exit 0
+fi
+chown root:proxy "\$new_bundle"
+chmod 640 "\$new_bundle"
+mv -f "\$new_bundle" "\$TLS_DIR/certificate.pem"
+if [[ \${1:-} != --initial ]]; then
     systemctl restart foxyproxy-tls.service
 fi
-HOOK
-    chmod 700 "$LIB/deploy-cert"
+EOF
+    chmod 700 "$LIB/deploy-cert" "$LIB/renew-cert"
     cat > "$SYSTEMD_DIR/foxyproxy-renew.service" <<EOF
 [Unit]
 Description=Renew the FoxyProxy TLS certificate
@@ -190,14 +247,15 @@ Wants=network-online.target
 After=network-online.target
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/certbot renew --quiet --config-dir $BASE/acme --work-dir /var/lib/foxyproxy-acme --logs-dir /var/log/foxyproxy-acme --deploy-hook $LIB/deploy-cert
+ExecStart=$LIB/renew-cert --quiet
+ExecStartPost=$LIB/deploy-cert
 EOF
     cat > "$SYSTEMD_DIR/foxyproxy-renew.timer" <<'EOF'
 [Unit]
-Description=Check FoxyProxy certificate renewal twice daily
+Description=Check FoxyProxy certificate renewal four times daily
 [Timer]
-OnCalendar=*-*-* 00,12:00:00
-RandomizedDelaySec=1h
+OnCalendar=*-*-* 00,06,12,18:00:00
+RandomizedDelaySec=30min
 Persistent=true
 [Install]
 WantedBy=timers.target
@@ -206,14 +264,14 @@ EOF
 }
 
 check_proxy() {
-    # Proxy certificate is checked against the public domain, connecting locally.
+    # Verify the public domain or IP against the certificate, connecting locally.
     # A config file keeps credentials out of argv and the process list.
     local attempt code
-    printf 'proxy = "https://%s:%s"\nproxy-user = "%s:%s"\n' "$DOMAIN" "$PORT" "$LOGIN" "$PASSWORD" > "$WORK/curl.conf"
+    printf 'proxy = "https://%s:%s"\nproxy-user = "%s:%s"\n' "$PROXY_HOST" "$PORT" "$LOGIN" "$PASSWORD" > "$WORK/curl.conf"
     chmod 600 "$WORK/curl.conf"
     for attempt in {1..15}; do
         if curl --disable --silent --show-error --fail --noproxy '' --config "$WORK/curl.conf" \
-            --resolve "$DOMAIN:$PORT:127.0.0.1" --connect-timeout 5 --max-time 25 \
+            --resolve "$PROXY_HOST:$PORT:127.0.0.1" --connect-timeout 5 --max-time 25 \
             https://example.com/ -o /dev/null 2> "$WORK/curl-error"; then break; fi
         if (( attempt == 15 )); then
             cat "$WORK/curl-error" >&2
@@ -222,12 +280,12 @@ check_proxy() {
         sleep 1
     done
     # HTTP target ensures curl exposes the actual proxy status, including 407.
-    code=$(curl --disable --silent --show-error --noproxy '' --proxy "https://$DOMAIN:$PORT" \
-        --resolve "$DOMAIN:$PORT:127.0.0.1" --max-time 15 \
+    code=$(curl --disable --silent --show-error --noproxy '' --proxy "https://$PROXY_HOST:$PORT" \
+        --resolve "$PROXY_HOST:$PORT:127.0.0.1" --max-time 15 \
         --output /dev/null --write-out '%{http_code}' http://example.com/)
     [[ $code == 407 ]] || die "Прокси без пароля должен вернуть 407, получен код $code."
     code=$(curl --disable --silent --show-error --noproxy '' --config "$WORK/curl.conf" \
-        --resolve "$DOMAIN:$PORT:127.0.0.1" --max-time 15 \
+        --resolve "$PROXY_HOST:$PORT:127.0.0.1" --max-time 15 \
         --output /dev/null --write-out '%{http_code}' http://169.254.169.254/)
     [[ $code == 403 ]] || die 'Проверка запрета доступа к метаданным VPS не прошла.'
 }
@@ -235,13 +293,23 @@ check_proxy() {
 main() {
     case ${1:-} in
         --help|-h)
-            printf 'Установка: sudo bash install-proxy.sh\nСтатус: sudo bash install-proxy.sh --status\nНужны Ubuntu/Debian, systemd, IPv4, домен с A-записью на VPS и свободный TCP 80.\n'
+            printf 'Установка: sudo bash install-proxy.sh\nСтатус: sudo bash install-proxy.sh --status\nПроверка продления: sudo bash install-proxy.sh --test-renewal\nНужны Ubuntu/Debian, systemd, публичный IPv4 или домен с A-записью на VPS и доступный TCP 80.\n'
             return ;;
         --status)
             (( EUID == 0 )) || die 'Используйте sudo.'
             [[ -f $BASE/complete ]] || die 'Завершённая установка не найдена.'
             show_result
             systemctl --no-pager status foxyproxy-squid.service foxyproxy-tls.service foxyproxy-renew.timer
+            return ;;
+        --test-renewal)
+            (( EUID == 0 )) || die 'Используйте sudo.'
+            [[ -f $BASE/complete ]] || die 'Завершённая установка не найдена.'
+            if [[ -x $LIB/renew-cert ]]; then
+                "$LIB/renew-cert" --dry-run
+            else
+                /usr/bin/certbot renew --dry-run --cert-name proxy --config-dir "$BASE/acme" \
+                    --work-dir /var/lib/foxyproxy-acme --logs-dir /var/log/foxyproxy-acme
+            fi
             return ;;
         '') ;;
         *) die 'Неизвестный параметр. Используйте --help.' ;;
@@ -270,14 +338,15 @@ main() {
         done
     fi
     say "Система: $PRETTY_NAME. Мастер установки HTTPS-прокси."
-    say 'Нужен домен (например proxy.example.org) с A-записью на IPv4 этого VPS.'
-    say 'В этой версии у домена не должно быть AAAA-записи. В Cloudflare выберите DNS only.'
+    say 'Можно указать публичный IPv4 VPS из панели провайдера и подключаться без домена.'
+    say 'Для подключения по домену нужна A-запись на VPS. Для этой версии не добавляйте AAAA. В Cloudflare выберите DNS only.'
     say 'Разрешите входящий TCP 80 в firewall провайдера. Он нужен также для продления сертификата.'
     while :; do
-        ask DOMAIN 'Домен прокси, без https://: '
-        DOMAIN=${DOMAIN,,}
-        valid_domain "$DOMAIN" && break
-        say 'Введите корректное доменное имя, например proxy.example.org.'
+        ask PROXY_HOST 'Публичный IPv4 или домен прокси (без https:// и порта): '
+        PROXY_HOST=${PROXY_HOST,,}
+        if valid_ipv4 "$PROXY_HOST"; then CERT_MODE=ip; break; fi
+        if valid_domain "$PROXY_HOST"; then CERT_MODE=domain; break; fi
+        say 'Введите корректный IPv4 (например 203.0.113.10) или домен (например proxy.example.org).'
     done
     while :; do
         ask EMAIL 'Email для регистрации в Let’s Encrypt: '
@@ -312,7 +381,7 @@ main() {
         say 'Порт занят или недопустим. Введите число 1–65535, кроме 80.'
     done
     port_free 80 || die 'TCP 80 занят. Нужен свободный порт 80 для Let’s Encrypt; работающий веб-сервер скрипт не останавливает.'
-    say "Будут установлены Squid, stunnel, Certbot; адрес: $DOMAIN:$PORT; логин: $LOGIN."
+    say "Будут установлены Squid, stunnel и Certbot. Адрес прокси — $PROXY_HOST:$PORT. Логин — $LOGIN."
     say 'Будет принят договор Let’s Encrypt: https://letsencrypt.org/repository/'
     say 'Если UFW активен, будут добавлены разрешения TCP 80 и порта прокси. SSH не меняется.'
     ask answer 'Начать установку? [д/Н]: '
@@ -346,6 +415,7 @@ main() {
     install -d -m 700 "$LIB" "$BASE/acme" /var/lib/foxyproxy-acme /var/log/foxyproxy-acme
     AUTH_HELPER=/usr/lib/squid/basic_ncsa_auth
     [[ -x $AUTH_HELPER ]] || die 'Не найден помощник авторизации Squid.'
+    select_certbot
     local major
     SQUID_BUILD=$(squid -v)
     major=$(sed -nE 's/^Squid Cache: Version ([0-9]+).*/\1/p' <<< "$SQUID_BUILD")
@@ -353,20 +423,27 @@ main() {
     curl --version | head -n 1
     curl --version | grep -qw HTTPS-proxy || die 'Системный curl не поддерживает HTTPS-прокси.'
 
-    say '2/5. Проверяем DNS и порты…'
-    python3 - "$DOMAIN" <<'PY'
+    say '2/5. Проверяем адрес и порты…'
+    local public_ips
+    public_ips=$(python3 - "$CERT_MODE" "$PROXY_HOST" <<'PY'
 import ipaddress, socket, sys
-name = sys.argv[1]
-try:
-    addresses = {r[4][0] for r in socket.getaddrinfo(name, 80, type=socket.SOCK_STREAM)}
-except socket.gaierror:
-    sys.exit('Домен не разрешается. Создайте A-запись и дождитесь обновления DNS.')
-if any(':' in a for a in addresses):
-    sys.exit('Обнаружена AAAA-запись. Для этой IPv4-версии удалите её и дождитесь обновления DNS.')
-if not addresses or any(not ipaddress.ip_address(a).is_global for a in addresses):
-    sys.exit('A-запись должна указывать на публичный IPv4 VPS.')
-print('IPv4 домена: ' + ', '.join(sorted(addresses)))
+mode, name = sys.argv[1:]
+if mode == 'ip':
+    addresses = {name}
+else:
+    try:
+        addresses = {r[4][0] for r in socket.getaddrinfo(name, 80, type=socket.SOCK_STREAM)}
+    except socket.gaierror:
+        sys.exit('Домен не разрешается. Создайте A-запись и дождитесь обновления DNS.')
+    if any(':' in a for a in addresses):
+        sys.exit('Обнаружена AAAA-запись. Для этой IPv4-версии удалите её и дождитесь обновления DNS.')
+ipv4s = [ipaddress.IPv4Address(a) for a in addresses]
+if not ipv4s or any(not ip.is_global or ip.is_multicast or ip.is_reserved for ip in ipv4s):
+    sys.exit('Укажите публичный IPv4 VPS. Если используете домен, его A-запись должна указывать на этот IPv4.')
+print(' '.join(sorted(addresses)))
 PY
+    )
+    say "Публичный IPv4 для проверки Let’s Encrypt: $public_ips"
     port_free "$PORT" && port_free 80 || die 'Выбранный порт или TCP 80 успел занять другой процесс.'
     INNER=$(python3 - "$PORT" <<'PY'
 import socket, sys
@@ -380,12 +457,8 @@ PY
     )
     SERVER_IPS=$(ip -o addr show scope global | awk '{split($4,a,"/"); printf "%s ",a[1]}')
     [[ -n $SERVER_IPS ]] || die 'Не удалось определить адреса VPS.'
-    # Include DNS addresses as well, including a public address behind NAT.
-    SERVER_IPS+=" $(python3 - "$DOMAIN" <<'PY'
-import socket, sys
-print(' '.join(sorted({r[4][0] for r in socket.getaddrinfo(sys.argv[1], 80, socket.AF_INET)})))
-PY
-    )"
+    # Include the public address even if the VPS is behind NAT.
+    SERVER_IPS+=" $public_ips"
     SERVER_IPS=$(printf '%s' "$SERVER_IPS" | python3 -c 'import sys; print(" ".join(sorted(set(sys.stdin.read().split()))))')
     if command -v ufw >/dev/null && LC_ALL=C ufw status | grep -q '^Status: active'; then
         ufw allow 80/tcp comment 'FoxyProxy certificate renewal'
@@ -395,11 +468,7 @@ PY
     ask answer 'Порты разрешены? Нажмите Enter для продолжения: '
 
     say '3/5. Выпускаем доверенный сертификат Let’s Encrypt…'
-    certbot certonly --standalone --preferred-challenges http --http-01-address 0.0.0.0 \
-        --non-interactive --agree-tos --email "$EMAIL" --domain "$DOMAIN" --cert-name proxy \
-        --keep-until-expiring --config-dir "$BASE/acme" \
-        --work-dir /var/lib/foxyproxy-acme --logs-dir /var/log/foxyproxy-acme
-    openssl x509 -in "$BASE/acme/live/proxy/fullchain.pem" -noout -checkhost "$DOMAIN" >/dev/null
+    issue_certificate
 
     say '4/5. Настраиваем авторизацию, службы и продление сертификата…'
     printf '%s\n' "$PASSWORD" | htpasswd -i -B -C 10 -c "$SQUID_DIR/foxyproxy-vps.passwords" "$LOGIN" >/dev/null
@@ -412,7 +481,7 @@ PY
     [[ $auth_result == OK* ]] || die 'Установленная сборка Squid не поддерживает созданный хеш пароля.'
     unset auth_result escaped_password
     write_configs
-    RENEWED_LINEAGE="$BASE/acme/live/proxy" "$LIB/deploy-cert"
+    "$LIB/deploy-cert" --initial
     squid -k parse -f "$SQUID_DIR/foxyproxy-vps.conf"
     systemctl daemon-reload
     systemctl enable --now foxyproxy-squid.service foxyproxy-tls.service foxyproxy-renew.timer
@@ -425,7 +494,7 @@ PY
     cat > "$BASE/connection.txt" <<EOF
 Название / Title: Мой VPS
 Тип / Type: HTTPS
-Хост / Hostname: $DOMAIN
+Хост / Hostname: $PROXY_HOST
 Порт / Port: $PORT
 Логин / Username: $LOGIN
 Пароль / Password: задан вами при установке

@@ -41,6 +41,26 @@ class InstallerTests(unittest.TestCase):
         for value in ['0', '80', '65536', '0443', '-1', '443;id', '1\n2', '']:
             self.assertNotEqual(bash('valid_port "$1"', value, ok=False).returncode, 0, value)
 
+    def test_ipv4_and_certificate_identifiers(self):
+        for value in ['203.0.113.10', '255.0.1.2']:
+            bash('valid_ipv4 "$1"', value)
+        for value in ['256.1.1.1', '010.1.1.1', '203.0.113.10:443', '::1', 'https://203.0.113.10']:
+            self.assertNotEqual(bash('valid_ipv4 "$1"', value, ok=False).returncode, 0, value)
+        fixture = '''
+fake_certbot() { printf '%s\\n' "$@"; }
+CERTBOT=fake_certbot; CERT_MODE=$1; PROXY_HOST=$2; EMAIL=user@example.org
+issue_certificate
+'''
+        ip_args = bash(fixture, 'ip', '203.0.113.10').stdout.splitlines()
+        self.assertIn('--standalone', ip_args)
+        self.assertIn('--ip-address', ip_args)
+        self.assertIn('shortlived', ip_args)
+        self.assertNotIn('--domain', ip_args)
+        domain_args = bash(fixture, 'domain', 'proxy.example.org').stdout.splitlines()
+        self.assertIn('--domain', domain_args)
+        self.assertNotIn('--ip-address', domain_args)
+        self.assertNotIn('shortlived', domain_args)
+
     def test_passwords_and_helper_escaping(self):
         password = 'Abcdef0123%3A+@!_./:,=-'
         bash('valid_password "$1"', password)
@@ -65,8 +85,10 @@ BASE="$1/base"; LIB="$1/lib"; SQUID_DIR="$1/squid"; TLS_DIR="$1/tls"; SYSTEMD_DI
 mkdir -p "$BASE" "$LIB" "$SQUID_DIR" "$TLS_DIR" "$SYSTEMD_DIR"
 chown() { :; }  # Rendering test only; do not require privileged ownership changes.
 INNER=32128; PORT=8443; AUTH_HELPER=/usr/lib/squid/basic_ncsa_auth; SERVER_IPS=203.0.113.1
+CERTBOT=/usr/bin/certbot; CERT_MODE=domain; PROXY_HOST=proxy.example.org
 write_configs
 bash -n "$LIB/deploy-cert"
+bash -n "$LIB/renew-cert"
 ''', temp)
             root = Path(temp)
             squid = (root / 'squid/foxyproxy-vps.conf').read_text()
@@ -82,13 +104,68 @@ bash -n "$LIB/deploy-cert"
             self.assertIn('sslVersionMin = TLSv1.2', tls)
             self.assertIn('accept = 0.0.0.0:8443', tls)
             self.assertIn('connect = 127.0.0.1:32128', tls)
+            self.assertIn('certificate.pem', tls)
             self.assertEqual(len(list((root / 'units').glob('*'))), 4)
             self.assertEqual(os.stat(root / 'lib/deploy-cert').st_mode & 0o777, 0o700)
+
+    def test_ip_renewal_deploys_changed_bundle_only(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            lineage = root / 'base/acme/live/proxy'
+            lineage.mkdir(parents=True)
+            for name in ['certbot', 'openssl', 'chown', 'systemctl']:
+                path = root / name
+                commands = {
+                    'certbot': 'printf "%s\\n" "$@"',
+                    'openssl': 'case $1 in verify) [[ " $* " == *" -verify_ip 203.0.113.10 "* ]];; '
+                               'x509) printf certkey;; pkey) printf "${TEST_KEY:-certkey}";; esac',
+                    'chown': 'exit 0',
+                    'systemctl': 'case $1 in restart) printf "%s\\n" "$*";; is-enabled) exit 1;; esac',
+                }
+                path.write_text('#!/bin/bash\n' + commands[name] + '\n')
+                path.chmod(0o700)
+            bash('''
+BASE="$1/base"; LIB="$1/lib"; SQUID_DIR="$1/squid"; TLS_DIR="$1/tls"; SYSTEMD_DIR="$1/units"
+mkdir -p "$LIB" "$SQUID_DIR" "$TLS_DIR" "$SYSTEMD_DIR"
+chown() { :; }
+INNER=32128; PORT=8443; AUTH_HELPER=/usr/lib/squid/basic_ncsa_auth; SERVER_IPS=203.0.113.10
+CERTBOT="$1/certbot"; CERT_MODE=ip; PROXY_HOST=203.0.113.10
+write_configs
+''', temp)
+            env = dict(os.environ, PATH=f'{root}:/usr/bin:/bin')
+            renewal = subprocess.run([root / 'lib/renew-cert', '--dry-run'],
+                                     env=env, text=True, capture_output=True, check=True)
+            self.assertEqual(renewal.stdout.splitlines()[:6],
+                             ['renew', '--non-interactive', '--cert-name', 'proxy', '--required-profile', 'shortlived'])
+            self.assertIn('--dry-run', renewal.stdout.splitlines())
+
+            def deploy(*flags, **kwargs):
+                return subprocess.run([root / 'lib/deploy-cert', *flags],
+                                      text=True, capture_output=True, env=kwargs.get('env', env))
+
+            bundle = root / 'tls/certificate.pem'
+            (lineage / 'fullchain.pem').write_text('first certificate\n')
+            (lineage / 'privkey.pem').write_text('first key\n')
+            first = deploy('--initial')
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(first.stdout, '')
+            self.assertEqual(bundle.read_text(), 'first certificate\nfirst key\n')
+            (lineage / 'fullchain.pem').write_text('new certificate\n')
+            mismatch = deploy(env=dict(env, TEST_KEY='wrong'))
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertEqual(bundle.read_text(), 'first certificate\nfirst key\n')
+            updated = deploy()
+            self.assertEqual(updated.returncode, 0, updated.stderr)
+            self.assertEqual(updated.stdout.strip(), 'restart foxyproxy-tls.service')
+            self.assertEqual(bundle.read_text(), 'new certificate\nfirst key\n')
+            unchanged = deploy()
+            self.assertEqual(unchanged.returncode, 0, unchanged.stderr)
+            self.assertEqual(unchanged.stdout, '')
 
     def test_selfcheck_rejects_anonymous_proxy(self):
         with tempfile.TemporaryDirectory() as temp:
             result = bash('''
-WORK="$1"; DOMAIN=proxy.example.org; PORT=8443; LOGIN=user; PASSWORD=Abcdef0123456789
+WORK="$1"; PROXY_HOST=proxy.example.org; PORT=8443; LOGIN=user; PASSWORD=Abcdef0123456789
 curl() {
     if [[ " $* " == *" --write-out "* ]]; then printf 200; fi
 }
@@ -100,10 +177,11 @@ check_proxy
     def test_selfcheck_success_and_secrets_not_in_arguments(self):
         with tempfile.TemporaryDirectory() as temp:
             bash('''
-WORK="$1"; DOMAIN=proxy.example.org; PORT=8443; LOGIN=user; PASSWORD=Abcdef0123456789
+WORK="$1"; PROXY_HOST=203.0.113.10; PORT=8443; LOGIN=user; PASSWORD=Abcdef0123456789
 curl() {
     [[ " $* " != *"$PASSWORD"* ]] || return 90
     [[ " $* " != *insecure* ]] || return 91
+    [[ " $* " == *" --resolve 203.0.113.10:8443:127.0.0.1 "* ]] || return 92
     if [[ " $* " == *"http://169.254.169.254/"* ]]; then printf 403
     elif [[ " $* " == *" --write-out "* ]]; then printf 407
     fi
