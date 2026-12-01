@@ -39,7 +39,7 @@ valid_ipv4() {
     for octet in "${octets[@]}"; do (( octet <= 255 )) || return 1; done
 }
 valid_password() {
-    [[ ${#1} -ge 16 && ${#1} -le 64 && $1 != *[!a-zA-Z0-9._@%+=:,/!\-]* ]]
+    [[ ${#1} -ge 6 && ${#1} -le 64 && $1 != *[!a-zA-Z0-9._@%+=:,/!\-]* ]]
 }
 port_free() {
     # Check both IPv4 and IPv6, including listeners bound to specific addresses.
@@ -359,7 +359,7 @@ main() {
         say 'Логин должен содержать 3–32 допустимых символа.'
     done
     while :; do
-        IFS= read -r -s -p 'Придумайте пароль (16–64 символа; латиница, цифры, . _ @ % + = : , / ! -): ' PASSWORD || die 'Ввод прерван.'
+        IFS= read -r -s -p 'Придумайте пароль из 6–64 символов (латиница, цифры, . _ @ % + = : , / ! -): ' PASSWORD || die 'Ввод прерван.'
         printf '\n'
         valid_password "$PASSWORD" || { say 'Неподходящая длина или символы. Попробуйте ещё раз.'; continue; }
         IFS= read -r -s -p 'Повторите пароль: ' CONFIRM || die 'Ввод прерван.'

@@ -63,8 +63,9 @@ issue_certificate
 
     def test_passwords_and_helper_escaping(self):
         password = 'Abcdef0123%3A+@!_./:,=-'
-        bash('valid_password "$1"', password)
-        for value in ['short', 'x' * 65, 'this password has spaces', 'Abcdef0123456789"',
+        for value in ['x' * 6, 'x' * 64, password]:
+            bash('valid_password "$1"', value)
+        for value in ['x' * 5, 'x' * 65, 'this password has spaces', 'Abcdef0123456789"',
                       'Abcdef0123456789\\', 'Abcdef0123456789\n', 'Пароль123456789012']:
             self.assertNotEqual(bash('valid_password "$1"', value, ok=False).returncode, 0)
         # All accepted characters survive the protocol used by Squid's auth helper.
