@@ -38,6 +38,68 @@ valid_ipv4() {
     IFS=. read -ra octets <<< "$1"
     for octet in "${octets[@]}"; do (( octet <= 255 )) || return 1; done
 }
+
+detect_server_ipv4() {
+    command -v python3 >/dev/null || return 1
+    ip -o -4 addr show scope global | python3 -c '
+import ipaddress
+import sys
+
+addresses = set()
+for line in sys.stdin:
+    ip = ipaddress.IPv4Interface(line.split()[3]).ip
+    if ip.is_global and not ip.is_multicast and not ip.is_reserved:
+        addresses.add(str(ip))
+
+ssh = sys.argv[1].split()
+if len(ssh) == 4 and ssh[2] in addresses:
+    print(ssh[2])
+elif len(addresses) == 1:
+    print(next(iter(addresses)))
+else:
+    sys.exit(1)
+' "${SSH_CONNECTION:-}"
+}
+
+choose_proxy_host() {
+    local detected_ip='' choice
+    detected_ip=$(detect_server_ipv4) || detected_ip=''
+    say 'Какой адрес использовать для прокси?'
+    if [[ -n $detected_ip ]]; then
+        printf '  1. Оставить IP-адрес сервера %s (Enter)\n  2. Ввести домен\n  3. Ввести другой IP-адрес\n' "$detected_ip"
+    else
+        printf '  1. Ввести публичный IP-адрес VPS (Enter)\n  2. Ввести домен\n'
+    fi
+
+    while :; do
+        ask choice 'Ваш выбор [1]: '
+        case ${choice:-1} in
+            1)
+                CERT_MODE=ip
+                if [[ -n $detected_ip ]]; then PROXY_HOST=$detected_ip; return; fi
+                break ;;
+            2) CERT_MODE=domain; break ;;
+            3) if [[ -n $detected_ip ]]; then CERT_MODE=ip; break; fi ;;
+        esac
+        say 'Выберите один из показанных вариантов.'
+    done
+
+    if [[ $CERT_MODE == domain ]]; then
+        while :; do
+            ask PROXY_HOST 'Домен прокси без https:// и порта: '
+            PROXY_HOST=${PROXY_HOST,,}
+            if valid_domain "$PROXY_HOST"; then return; fi
+            say 'Введите корректный домен, например proxy.example.org.'
+        done
+    fi
+
+    while :; do
+        ask PROXY_HOST 'Публичный IPv4 VPS из панели провайдера без порта: '
+        if valid_ipv4 "$PROXY_HOST"; then return; fi
+        say 'Введите IPv4 в виде четырёх чисел через точку.'
+    done
+}
+
 valid_password() {
     [[ ${#1} -ge 6 && ${#1} -le 64 && $1 != *[!a-zA-Z0-9._@%+=:,/!\-]* ]]
 }
@@ -338,16 +400,11 @@ main() {
         done
     fi
     say "Система: $PRETTY_NAME. Мастер установки HTTPS-прокси."
-    say 'Можно указать публичный IPv4 VPS из панели провайдера и подключаться без домена.'
-    say 'Для подключения по домену нужна A-запись на VPS. Для этой версии не добавляйте AAAA. В Cloudflare выберите DNS only.'
     say 'Разрешите входящий TCP 80 в firewall провайдера. Он нужен также для продления сертификата.'
-    while :; do
-        ask PROXY_HOST 'Публичный IPv4 или домен прокси (без https:// и порта): '
-        PROXY_HOST=${PROXY_HOST,,}
-        if valid_ipv4 "$PROXY_HOST"; then CERT_MODE=ip; break; fi
-        if valid_domain "$PROXY_HOST"; then CERT_MODE=domain; break; fi
-        say 'Введите корректный IPv4 (например 203.0.113.10) или домен (например proxy.example.org).'
-    done
+    choose_proxy_host
+    if [[ $CERT_MODE == domain ]]; then
+        say 'Для подключения по домену нужна A-запись на VPS. Для этой версии не добавляйте AAAA. В Cloudflare выберите DNS only.'
+    fi
     while :; do
         ask EMAIL 'Email для регистрации в Let’s Encrypt: '
         [[ $EMAIL =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]] && break

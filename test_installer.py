@@ -9,10 +9,10 @@ HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / 'install-proxy.sh'
 
 
-def bash(code, *args, ok=True):
+def bash(code, *args, ok=True, stdin=None):
     proc = subprocess.run(
         ['bash', '-c', 'source "$1"; shift\n' + code, 'test', str(SCRIPT), *args],
-        text=True, capture_output=True,
+        text=True, capture_output=True, input=stdin,
     )
     if ok and proc.returncode:
         raise AssertionError(proc.stdout + proc.stderr)
@@ -60,6 +60,31 @@ issue_certificate
         self.assertIn('--domain', domain_args)
         self.assertNotIn('--ip-address', domain_args)
         self.assertNotIn('shortlived', domain_args)
+
+    def test_proxy_host_menu_defaults_to_server_ipv4_or_accepts_domain(self):
+        fixture = '''
+addresses=$1
+SSH_CONNECTION=$2
+ip() { printf '%s\\n' "$addresses"; }
+choose_proxy_host
+printf 'selected=%s %s\\n' "$CERT_MODE" "$PROXY_HOST"
+'''
+        public = '2: eth0 inet 8.8.8.8/24 scope global eth0'
+        private = '3: eth1 inet 10.1.2.3/24 scope global eth1'
+        other_public = '4: eth2 inet 1.1.1.1/24 scope global eth2'
+        scenarios = [
+            (public, '', '\n', 'ip 8.8.8.8'),
+            (public, '', '2\nhttps://bad.example.org\nProxy.Example.ORG\n', 'domain proxy.example.org'),
+            (public, '', '3\n1.1.1.1\n', 'ip 1.1.1.1'),
+            (private, '', '\n1.1.1.1\n', 'ip 1.1.1.1'),
+            (private, '', '2\nproxy.example.org\n', 'domain proxy.example.org'),
+            (public + '\n' + other_public, '10.0.0.2 12345 1.1.1.1 22', '\n', 'ip 1.1.1.1'),
+            (public + '\n' + other_public, '', '\n1.1.1.1\n', 'ip 1.1.1.1'),
+        ]
+        for addresses, ssh, inputs, selected in scenarios:
+            with self.subTest(addresses=addresses, ssh=ssh, inputs=inputs):
+                result = bash(fixture, addresses, ssh, stdin=inputs)
+                self.assertEqual(result.stdout.splitlines()[-1], f'selected={selected}')
 
     def test_passwords_and_helper_escaping(self):
         password = 'Abcdef0123%3A+@!_./:,=-'
