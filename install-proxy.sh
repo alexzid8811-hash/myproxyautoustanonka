@@ -109,6 +109,20 @@ port_free() {
     listeners=$(ss -H -ltn "sport = :$1") || return 1
     [[ -z $listeners ]]
 }
+check_acme_port() {
+    local listeners
+    command -v ss >/dev/null || die 'Для проверки TCP 80 нужен ss из пакета iproute2.'
+    # Some builds print a netlink error but still exit with status zero.
+    if ! listeners=$(LC_ALL=C ss -H -ltnp 'sport = :80' 2>&1) ||
+        [[ -n $listeners && $listeners != LISTEN[[:space:]]* ]]; then
+        printf '%s\n' "$listeners" >&2
+        die 'Не удалось проверить TCP 80 через ss.'
+    fi
+    if [[ -n $listeners ]]; then
+        printf '\nTCP 80 слушают:\n%s\n' "$listeners" >&2
+        die 'TCP 80 занят. Для проверки Let’s Encrypt этому установщику нужен свободный порт 80.'
+    fi
+}
 choose_port() {
     local p
     for p in 443 8443 9443 {20000..20100}; do
@@ -355,7 +369,11 @@ check_proxy() {
 main() {
     case ${1:-} in
         --help|-h)
-            printf 'Установка: sudo bash install-proxy.sh\nСтатус: sudo bash install-proxy.sh --status\nПроверка продления: sudo bash install-proxy.sh --test-renewal\nНужны Ubuntu/Debian, systemd, публичный IPv4 или домен с A-записью на VPS и доступный TCP 80.\n'
+            printf 'Установка: sudo bash install-proxy.sh\nПроверка TCP 80: sudo bash install-proxy.sh --check-port-80\nСтатус: sudo bash install-proxy.sh --status\nПроверка продления: sudo bash install-proxy.sh --test-renewal\nНужны Ubuntu/Debian, systemd, публичный IPv4 или домен с A-записью на VPS и доступный TCP 80.\n'
+            return ;;
+        --check-port-80)
+            check_acme_port
+            say 'TCP 80 свободен на сервере. Проверьте, что входящий TCP 80 разрешён в firewall провайдера.'
             return ;;
         --status)
             (( EUID == 0 )) || die 'Используйте sudo.'
@@ -388,6 +406,7 @@ main() {
     exec 9>/run/lock/foxyproxy-installer.lock
     flock -n 9 || die 'Другой экземпляр установщика уже работает.'
     if [[ -f $BASE/complete ]]; then show_result; return; fi
+    check_acme_port
     if [[ -e $BASE && ! -f $BASE/installer-owned ]]; then
         die "$BASE уже существует и не принадлежит этому установщику."
     fi
@@ -437,12 +456,12 @@ main() {
         valid_port "$PORT" && port_free "$PORT" && break
         say 'Порт занят или недопустим. Введите число 1–65535, кроме 80.'
     done
-    port_free 80 || die 'TCP 80 занят. Нужен свободный порт 80 для Let’s Encrypt; работающий веб-сервер скрипт не останавливает.'
     say "Будут установлены Squid, stunnel и Certbot. Адрес прокси — $PROXY_HOST:$PORT. Логин — $LOGIN."
     say 'Будет принят договор Let’s Encrypt: https://letsencrypt.org/repository/'
     say 'Если UFW активен, будут добавлены разрешения TCP 80 и порта прокси. SSH не меняется.'
     ask answer 'Начать установку? [д/Н]: '
     [[ $answer == д || $answer == Д || $answer == y || $answer == Y ]] || { unset PASSWORD; return; }
+    check_acme_port
 
     install -d -m 750 "$BASE"
     touch "$BASE/installer-owned"
@@ -501,7 +520,7 @@ print(' '.join(sorted(addresses)))
 PY
     )
     say "Публичный IPv4 для проверки Let’s Encrypt: $public_ips"
-    port_free "$PORT" && port_free 80 || die 'Выбранный порт или TCP 80 успел занять другой процесс.'
+    port_free "$PORT" || die 'Выбранный порт прокси успел занять другой процесс.'
     INNER=$(python3 - "$PORT" <<'PY'
 import socket, sys
 with socket.socket() as s:
@@ -523,6 +542,7 @@ PY
     fi
     say "В firewall провайдера должны быть разрешены TCP 80 и $PORT."
     ask answer 'Порты разрешены? Нажмите Enter для продолжения: '
+    check_acme_port
 
     say '3/5. Выпускаем доверенный сертификат Let’s Encrypt…'
     issue_certificate

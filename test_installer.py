@@ -104,6 +104,24 @@ printf 'selected=%s %s\\n' "$CERT_MODE" "$PROXY_HOST"
         self.assertNotEqual(result.returncode, 0)
         bash('ss() { :; }; port_free 443')
 
+    def test_port_80_check_reports_listener_or_inspection_failure(self):
+        free = bash('ss() { :; }; main --check-port-80')
+        self.assertIn('TCP 80 свободен', free.stdout)
+        occupied = bash('''
+ss() { printf 'LISTEN 0 128 0.0.0.0:80 users:(("nginx",pid=123))\\n'; }
+main --check-port-80
+''', ok=False)
+        self.assertNotEqual(occupied.returncode, 0)
+        self.assertIn('TCP 80 занят', occupied.stderr)
+        self.assertIn('nginx', occupied.stderr)
+        failed = bash('ss() { return 1; }; main --check-port-80', ok=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('Не удалось проверить TCP 80', failed.stderr)
+        netlink_error = bash('ss() { printf "Cannot open netlink socket\\n" >&2; }; main --check-port-80', ok=False)
+        self.assertNotEqual(netlink_error.returncode, 0)
+        self.assertIn('Не удалось проверить TCP 80', netlink_error.stderr)
+        self.assertNotIn('TCP 80 свободен', netlink_error.stdout)
+
     def test_rendered_configs_and_hook_syntax(self):
         with tempfile.TemporaryDirectory() as temp:
             bash('''
